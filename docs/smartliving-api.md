@@ -39,15 +39,16 @@ This sets the myaccount session cookies.
 GET https://myaccount.mytnb.com.my/AccountManagement/IndividualDashboard
 ```
 
-The account dashboard's **View Energy Usage** link points to:
+The account dashboard's **View Energy Usage** links point to:
 
 ```
 /AccountManagement/SmartMeter/Index/TRIL?caNo=<token>
 ```
 
-`caNo` is an encrypted 50-character token, not the account number, so it can
-only be read from this page. The HTML escapes the link's `&` as `&amp;`.
-There's no such link if the account has no smart meter.
+There is one link per account with a smart meter. `caNo` is an encrypted
+50-character token, not the account number, so it can only be read from this
+page. The HTML escapes the link's `&` as `&amp;`. There's no such link if the
+account has no smart meter.
 
 ## 4. Open the smart meter page
 
@@ -68,6 +69,13 @@ The page embeds:
 - `"sdpudcid":"<digits>"`: the meter id that the data requests need.
 - `accountnumber=<12 digits>`: the meter's Contract Account (CA), the same
   number the myTNB app uses.
+
+For a login with several smart meters, each meter's own smart meter page is
+opened before its dashboard, so the session selects that account and the
+dashboard names its CA and meter id. Only accounts selected in the
+integration's options are scraped; their hourly statistics are stored under
+`mytnb:usage_<ca>` / `mytnb:cost_<ca>` (a login with a single smart meter
+keeps the login-level statistic id).
 
 The smartliving firewall rejects requests without browser-like headers (`Host`,
 `Accept`, `Accept-Encoding`, `Accept-Language`, `User-Agent`). Since 11 December

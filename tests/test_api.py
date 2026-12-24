@@ -573,6 +573,95 @@ async def test_meter_account_number_unknown_without_it(client):
     assert client.account_number is None
 
 
+# A multi-account login: the portal's default account is the first link, but
+# only the accounts ticked in Options may be scraped.
+DEFAULT_CA = "210000000101"
+SELECTED_A = "210000000102"
+SELECTED_B = "210000000103"
+UNSELECTED_CA = "210000000104"
+
+
+def _dashboard_for(sdpudcid: str, ca: str) -> str:
+    return (
+        f'<script>var x = {{"sdpudcid":"{sdpudcid}",'
+        f'"billcyclesurn":"/billcycle?orgname=TNB&accountnumber={ca}"}};</script>'
+    )
+
+
+def _smartmeter_links(*tokens: str) -> str:
+    return "".join(
+        f'<a href="/AccountManagement/SmartMeter/Index/TRIL?caNo={token}">'
+        "View Energy Usage</a>"
+        for token in tokens
+    )
+
+
+@pytest.fixture
+def multi_account_portal(discovering_client, fake_tnb):
+    """Four accounts on one login: the first is the portal's default."""
+    fake_tnb.account_dashboard_bodies = [_smartmeter_links("DEFAULT", "A", "B", "OTHER")]
+    fake_tnb.dashboard_pages = {
+        "DEFAULT": _dashboard_for("1001", DEFAULT_CA),
+        "A": _dashboard_for("2001", SELECTED_A),
+        "B": _dashboard_for("3001", SELECTED_B),
+        "OTHER": _dashboard_for("4001", UNSELECTED_CA),
+    }
+    fake_tnb.timeseries_by_sdpudcid = {
+        "1001": {
+            "usage": [timeseries_payload("usage", [("2026-07-12 22:00", 9.0)])],
+            "cost": [timeseries_payload("cost", [("2026-07-12 00:00", 90.0)])],
+        },
+        "2001": {
+            "usage": [timeseries_payload("usage", [("2026-07-12 22:00", 1.0)])],
+            "cost": [timeseries_payload("cost", [("2026-07-12 00:00", 4.0)])],
+        },
+        "3001": {
+            "usage": [timeseries_payload("usage", [("2026-07-12 22:00", 2.0)])],
+            "cost": [timeseries_payload("cost", [("2026-07-12 00:00", 8.0)])],
+        },
+        "4001": {
+            "usage": [timeseries_payload("usage", [("2026-07-12 22:00", 7.0)])],
+            "cost": [timeseries_payload("cost", [("2026-07-12 00:00", 70.0)])],
+        },
+    }
+    return discovering_client, fake_tnb
+
+
+async def test_get_data_scrapes_only_selected_accounts(multi_account_portal):
+    """Unselected accounts are never queried; each feed is kept per CA."""
+    client, fake_tnb = multi_account_portal
+
+    data = await client.async_get_data(
+        START, END, accounts={SELECTED_A, SELECTED_B}
+    )
+
+    assert data.scoped is True
+    assert set(data.meters) == {SELECTED_A, SELECTED_B}
+    assert data.meters[SELECTED_A].sdpudcid == "2001"
+    assert [p.value for p in data.meters[SELECTED_A].usage] == [1.0]
+    assert [p.value for p in data.meters[SELECTED_A].cost] == [4.0]
+    assert data.meters[SELECTED_B].sdpudcid == "3001"
+    assert [p.value for p in data.meters[SELECTED_B].usage] == [2.0]
+    # The single sensor feed follows a selected account, never the default.
+    assert [p.value for p in data.usage] == [1.0]
+    assert [p.value for p in data.cost] == [4.0]
+
+    queried = {q["sdpudcid"] for q in fake_tnb.timeseries_queries}
+    assert queried == {"2001", "3001"}
+
+
+async def test_get_data_without_filter_scrapes_every_meter(multi_account_portal):
+    """With all accounts ticked, every smart meter on the login is scraped."""
+    client, fake_tnb = multi_account_portal
+
+    data = await client.async_get_data(START, END)
+
+    assert data.scoped is True
+    assert set(data.meters) == {DEFAULT_CA, SELECTED_A, SELECTED_B, UNSELECTED_CA}
+    queried = {q["sdpudcid"] for q in fake_tnb.timeseries_queries}
+    assert queried == {"1001", "2001", "3001", "4001"}
+
+
 def test_worst_case_waits_fit_home_assistant_setup_timeout():
     """A first refresh still running after 300 s is cancelled and not retried.
 

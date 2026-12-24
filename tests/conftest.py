@@ -80,9 +80,15 @@ class FakeTNB:
     def __init__(self) -> None:
         self.login_body = LOGIN_PAGE
         self.dashboard_bodies: list[str] = [DASHBOARD_PAGE]
+        # Smart meter pages name their caNo in the query; the smartliving
+        # dashboard that follows is for that meter.
+        self.active_ca: str | None = None
+        self.dashboard_pages: dict[str, str] = {}
         self.dashboard_status = 200
         # per-metric queues of dict (JSON payload) or int (HTTP status)
         self.timeseries: dict[str, list[dict | int]] = {}
+        # per-sdpudcid metric queues, for multi-meter tests
+        self.timeseries_by_sdpudcid: dict[str, dict[str, list[dict | int]]] = {}
         self.login_count = 0
         self.commodity_visits: list[str] = []
         self.timeseries_queries: list[dict[str, str]] = []
@@ -125,11 +131,16 @@ class FakeTNB:
         return response
 
     async def _smartmeter(self, request: web.Request) -> web.Response:
+        self.active_ca = request.query.get("caNo")
         return web.Response(text="")
 
     async def _dashboard(self, request: web.Request) -> web.Response:
+        if self.active_ca in self.dashboard_pages:
+            body = self.dashboard_pages[self.active_ca]
+        else:
+            body = self._pop(self.dashboard_bodies)
         return web.Response(
-            text=self._pop(self.dashboard_bodies),
+            text=body,
             status=self.dashboard_status,
             content_type="text/html",
         )
@@ -141,7 +152,9 @@ class FakeTNB:
     async def _timeseries(self, request: web.Request) -> web.Response:
         metric = request.query.get("metric", "")
         self.timeseries_queries.append(dict(request.query))
-        entry = self._pop(self.timeseries[metric])
+        queues = self.timeseries_by_sdpudcid.get(request.query.get("sdpudcid", ""))
+        source = queues if queues is not None else self.timeseries
+        entry = self._pop(source[metric])
         if isinstance(entry, int):
             return web.Response(status=entry)
         return web.json_response(entry)
