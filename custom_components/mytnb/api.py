@@ -443,39 +443,62 @@ def _is_login_url(url: Any) -> bool:
 
 def _dashboard_diagnostics(html: str) -> list[str]:
     """TEMP DIAGNOSTIC: describe the account dashboard HTML for debugging."""
+    def _flat(text: str) -> str:
+        return re.sub(r"\s+", " ", text).strip()
+
+    lines: list[str] = []
     low = html.lower()
-    lines = [
-        f"len={len(html)} smartmeter={low.count('smartmeter')} "
-        f"tril={low.count('tril')} cano={low.count('cano')} "
-        f"energyusage={low.count('energy usage')} printpdf={low.count('printpdf')} "
-        f"accountnumber={low.count('accountnumber')} href={low.count('href=')} "
-        f"script={low.count('<script')} "
-        f"accountmanagement={low.count('accountmanagement')} "
-        f"login={low.count('login')}"
-    ]
+    lines.append(
+        f"len={len(html)} smartmeter={low.count('smartmeter')} tril={low.count('tril')} "
+        f"cano={low.count('cano')} energyusage={low.count('energy usage')} "
+        f"printpdf={low.count('printpdf')} accountlistitem={low.count('accountlistitem')} "
+        f"script={low.count('<script')}"
+    )
 
-    def _ctxs(label: str, pattern: str, before: int = 150, after: int = 300) -> None:
-        for i, m in enumerate(re.finditer(pattern, html, re.I)):
-            s = max(0, m.start() - before)
-            e = min(len(html), m.end() + after)
-            snippet = re.sub(r"\s+", " ", html[s:e])
-            lines.append(f"{label}@{m.start()}: {snippet[:450]}")
-            if i >= 14:
-                break
+    items = re.findall(r"(?is)<li\b[^>]*accountListItem[^>]*>.*?</li>", html)
+    lines.append(f"accountListItems={len(items)}")
+    for i, item in enumerate(items[:10]):
+        lines.append(f"ITEM{i}: {_flat(item)[:1300]}")
 
-    _ctxs("TRIL", r"TRIL")
-    _ctxs("SmartMeter", r"SmartMeter")
-    _ctxs("caNo", r"caNo")
-    _ctxs("12digits", r"\b\d{12}\b")
-    hrefs = sorted(set(re.findall(r'href=["\']([^"\']+)["\']', html)))
-    interesting = [
-        h for h in hrefs if any(k in h.lower() for k in ("account", "meter", "energy", "smart"))
-    ]
-    lines.append(f"hrefs({len(hrefs)} interesting={len(interesting)}): " + " | ".join(interesting)[:1800])
-    srcs = sorted(set(re.findall(r'<script[^>]+src=["\']([^"\']+)', html)))
-    lines.append(f"scripts({len(srcs)}): " + " | ".join(srcs)[:1800])
-    eps = sorted(set(re.findall(r'["\'](/[A-Za-z][A-Za-z0-9/_-]{3,80})["\']', html)))
-    lines.append(f"endpoints({len(eps)}): " + " | ".join(eps)[:1800])
+    for i, m in enumerate(re.finditer(r"PrintPDF", html)):
+        s, e = max(0, m.start() - 200), min(len(html), m.end() + 200)
+        lines.append(f"PRINTPDF{i}@{m.start()}: {_flat(html[s:e])[:400]}")
+        if i >= 12:
+            break
+
+    for i, m in enumerate(re.finditer(r"Energy Usage", html, re.I)):
+        s, e = max(0, m.start() - 200), min(len(html), m.end() + 200)
+        lines.append(f"ENERGY{i}@{m.start()}: {_flat(html[s:e])[:400]}")
+        if i >= 10:
+            break
+
+    for i, m in enumerate(re.finditer(r"(?is)<script\b(?![^>]*\bsrc=)[^>]*>(.*?)</script>", html)):
+        body = m.group(1)
+        if any(
+            k in body
+            for k in (
+                "accountNo",
+                "allowedAccountList",
+                "accountListItem",
+                "IndividualDashboard",
+                "PrintPDF",
+            )
+        ):
+            flat = _flat(body)
+            lines.append(f"SCRIPT{i} len={len(body)}")
+            for j in range(0, min(len(flat), 6000), 500):
+                lines.append(f"SCRIPT{i}::{j}: {flat[j:j + 500]}")
+
+    onclicks = sorted(set(re.findall(r"""onclick=["']([^"']+)["']""", html)))
+    lines.append(f"onclicks({len(onclicks)}): " + " | ".join(onclicks)[:1800])
+
+    idx = html.find("accountListItem")
+    if idx < 0:
+        idx = html.find("accountNo")
+    if idx >= 0:
+        chunk = _flat(html[max(0, idx - 1500) : idx + 8000])
+        for j in range(0, min(len(chunk), 9500), 500):
+            lines.append(f"LISTREGION::{j}: {chunk[j:j + 500]}")
     return lines
 
 
