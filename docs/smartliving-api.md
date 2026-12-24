@@ -74,7 +74,17 @@ afterwards.
 GET https://myaccount.mytnb.com.my/AccountManagement/SmartMeter/Index/TRIL?caNo=<token>
 ```
 
-This carries the session over to `smartliving.myaccount.mytnb.com.my`.
+The page holds a hidden form the browser auto-submits to hand the session
+over to smartliving, naming the account:
+
+```
+POST https://smartliving.myaccount.mytnb.com.my/login?renew
+USERTOKEN=<hidden token>&CA_NO=<12-digit CA>
+```
+
+Without this POST, smartliving keeps showing whichever meter it last had, so
+on a multi-account login it stays on the first account. The integration
+reads the form and posts it before loading the smartliving dashboard.
 
 ## 5. Get the meter id
 

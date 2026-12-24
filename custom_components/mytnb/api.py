@@ -78,6 +78,12 @@ _ACCOUNT_DIGITS_RE = re.compile(r"\b(\d{12})\b")
 # The dashboard states which account it was rendered for.
 _SELECTED_ACCOUNT_RE = re.compile(r'var\s+accountNo\s*=\s*"(\d{12})"')
 _FORM_FIELD_RE = re.compile(r'name="([^"]+)" value="([^"]*)"')
+# The smartmeter page auto-submits a form posting these fields to smartliving.
+_FORM_RE = re.compile(r"(?is)<form\b([^>]*)>(.*?)</form>")
+_FORM_ACTION_RE = re.compile(r'\baction=["\']([^"\']+)["\']', re.I)
+_INPUT_TAG_RE = re.compile(r"(?is)<input\b[^>]*>")
+_INPUT_NAME_RE = re.compile(r'\bname=["\']([^"\']+)["\']', re.I)
+_INPUT_VALUE_RE = re.compile(r'\bvalue=["\']([^"\']*)["\']', re.I)
 _SDPUDCID_RE = re.compile(r'"sdpudcid":"(\d+)"')
 _BILL_TOKEN_RE = re.compile(r"PrintPDF\(\s*'([0-9A-Fa-f]+)'\s*\)")
 # Account-level JSON embedded in the dashboard of any logged-in account,
@@ -470,6 +476,32 @@ def _parse_account_list(html: str) -> dict[str, str]:
     return accounts
 
 
+def _smartmeter_handoff(html: str) -> tuple[str, dict[str, str]] | None:
+    """The form the smartmeter page auto-submits to open smartliving.
+
+    The page posts USERTOKEN and the account's CA_NO to smartliving's
+    /login?renew; without it smartliving keeps showing whichever meter it
+    last had, which on a multi-account login is always the first one.
+    """
+    for attrs, body in _FORM_RE.findall(html):
+        fields: dict[str, str] = {}
+        for tag in _INPUT_TAG_RE.findall(body):
+            name = _INPUT_NAME_RE.search(tag)
+            value = _INPUT_VALUE_RE.search(tag)
+            if name is not None and value is not None:
+                fields[name.group(1)] = value.group(1)
+        if "USERTOKEN" not in fields or "CA_NO" not in fields:
+            continue
+        action = _FORM_ACTION_RE.search(attrs)
+        if action is None:
+            continue
+        url = action.group(1).replace("&amp;", "&")
+        if url.startswith("/"):
+            url = f"{_SMARTLIVING_BASE}{url}"
+        return url, fields
+    return None
+
+
 class MyTNBClient:
     """Client for the MyTNB smart meter portal.
 
@@ -803,7 +835,7 @@ class MyTNBClient:
         )
 
     async def _open_smartmeter_page(self, path: str) -> None:
-        """Open a smartmeter page to carry the session over to smartliving."""
+        """Open a smartmeter page and hand the session over to smartliving."""
         try:
             async with self._session.get(f"{_ACCOUNT_BASE}{path}") as response:
                 _LOGGER.debug(
@@ -815,6 +847,30 @@ class MyTNBClient:
                     raise MyTNBConnectionError(
                         f"Smartmeter page returned status {response.status}"
                     )
+                html = await response.text()
+            handoff = _smartmeter_handoff(html)
+            if handoff is not None:
+                url, fields = handoff
+                async with self._session.post(
+                    url,
+                    data=fields,
+                    headers={
+                        **_HTML_HEADERS,
+                        "Referer": f"{_ACCOUNT_BASE}{path}",
+                        "Origin": _ACCOUNT_BASE,
+                    },
+                ) as response:
+                    _LOGGER.debug(
+                        "Login #%d: smartliving handoff for CA %s: %s",
+                        self._login_count,
+                        fields.get("CA_NO"),
+                        _describe_chain(response.history, response),
+                    )
+                    if response.status in (401, 403):
+                        raise MyTNBAuthError(
+                            f"Smartliving handoff rejected (status {response.status})"
+                        )
+                    response.raise_for_status()
         except aiohttp.TooManyRedirects as err:
             raise MyTNBConnectionError(
                 f"Login flow failed: {_safe_error(err)}"

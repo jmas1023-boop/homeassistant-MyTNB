@@ -553,6 +553,12 @@ async def test_smartmeter_url_found_on_account_dashboard(discovering_client, fak
     await discovering_client.async_authenticate()
 
 
+async def test_smartmeter_page_hands_session_to_smartliving(client, fake_tnb):
+    """The smartmeter page's auto-submitted form selects the meter."""
+    await client.async_authenticate()
+    assert fake_tnb.smartliving_handoffs == [("TESTCA", "CA")]
+
+
 async def test_no_smartmeter_link_means_no_smart_meter(discovering_client, fake_tnb):
     fake_tnb.account_dashboard_bodies = ["<html>account without a smart meter</html>"]
     with pytest.raises(api.MyTNBNoSmartMeterError):
@@ -743,6 +749,10 @@ async def test_discovery_selects_each_account_to_find_its_meter(switched_multi_a
     # on the account it started on.
     assert SEL_OTHER not in fake_tnb.account_switches
     assert fake_tnb.account_switches[-1] == SEL_DEFAULT
+    # Each meter's smartmeter page handed smartliving its own USERTOKEN.
+    tokens = [token for token, _ in fake_tnb.smartliving_handoffs]
+    assert "A" in tokens
+    assert "B" in tokens
 
 
 async def test_discovery_skips_prepaid_account(switched_multi_account_portal):

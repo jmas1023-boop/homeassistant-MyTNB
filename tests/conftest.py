@@ -83,6 +83,8 @@ class FakeTNB:
         # Smart meter pages name their caNo in the query; the smartliving
         # dashboard that follows is for that meter.
         self.active_ca: str | None = None
+        # (USERTOKEN, CA_NO) pairs posted to smartliving's /login?renew.
+        self.smartliving_handoffs: list[tuple[str, str]] = []
         self.dashboard_pages: dict[str, str] = {}
         self.dashboard_status = 200
         # per-metric queues of dict (JSON payload) or int (HTTP status)
@@ -109,6 +111,7 @@ class FakeTNB:
         self.app.router.add_post("/api/sitecore/Account/Login", self._login)
         self.app.router.add_post("/SSO/SSOHandler", self._sso)
         self.app.router.add_get("/AccountManagement/SmartMeter/Index/TRIL", self._smartmeter)
+        self.app.router.add_post("/login", self._smartliving_login)
         self.app.router.add_get("/dashboard", self._dashboard)
         self.app.router.add_get("/commodity/electric/{metric}", self._commodity)
         self.app.router.add_get("/my_energy_request/timeseries", self._timeseries)
@@ -141,8 +144,23 @@ class FakeTNB:
         return response
 
     async def _smartmeter(self, request: web.Request) -> web.Response:
-        self.active_ca = request.query.get("caNo")
-        return web.Response(text="")
+        token = request.query.get("caNo") or ""
+        # The real page auto-submits this form to hand the session over.
+        action = f"{request.url.origin()}/login?renew"
+        body = (
+            f'<form id="formSmartMeterRequest" action="{action}" method="post">'
+            f'<input id="USERTOKEN" name="USERTOKEN" type="hidden" value="{token}" />'
+            '<input id="CA_NO" name="CA_NO" type="hidden" value="CA" />'
+            "</form>"
+        )
+        return web.Response(text=body, content_type="text/html")
+
+    async def _smartliving_login(self, request: web.Request) -> web.Response:
+        form = await request.post()
+        user_token = form.get("USERTOKEN", "")
+        self.smartliving_handoffs.append((user_token, form.get("CA_NO", "")))
+        self.active_ca = user_token
+        return web.Response(text="ok")
 
     async def _dashboard(self, request: web.Request) -> web.Response:
         if self.active_ca in self.dashboard_pages:
