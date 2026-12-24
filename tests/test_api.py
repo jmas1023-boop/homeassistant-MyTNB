@@ -662,6 +662,123 @@ async def test_get_data_without_filter_scrapes_every_meter(multi_account_portal)
     assert queried == {"1001", "2001", "3001", "4001"}
 
 
+# The real dashboard renders the "View Energy Usage" link only for its
+# currently selected account; the others are reached by selecting them via
+# CheckIsPrepaymentCA and loading the dashboard again.
+SEL_DEFAULT = "50000000-0000-4000-8000-000000000001"
+SEL_A = "50000000-0000-4000-8000-000000000002"
+SEL_B = "50000000-0000-4000-8000-000000000003"
+SEL_OTHER = "50000000-0000-4000-8000-000000000004"
+
+
+def _dashboard_with_account_list() -> str:
+    items = "".join(
+        f'<li id="{selector}" class="list-group-item accountListItem">'
+        f'<div class="list-group-item-title"> {name} - {ca} </div></li>'
+        for selector, name, ca in (
+            (SEL_DEFAULT, "puchong", DEFAULT_CA),
+            (SEL_A, "T145", SELECTED_A),
+            (SEL_B, "upstairs", SELECTED_B),
+            (SEL_OTHER, "kampung", UNSELECTED_CA),
+        )
+    )
+    return (
+        f'<ul class="list-group">{items}</ul>'
+        f'<script>var accountNo = "{DEFAULT_CA}";</script>'
+        + _smartmeter_links("DEFAULT")
+    )
+
+
+@pytest.fixture
+def switched_multi_account_portal(client, fake_tnb):
+    """A login where only the selected account's smartmeter link is rendered."""
+    # `client` has a configured smartmeter URL, so login skips discovery and
+    # the scoped discovery in async_get_data is what runs.
+    fake_tnb.account_dashboard_bodies = [_dashboard_with_account_list()]
+    fake_tnb.account_selector_pages = {
+        SEL_A: _smartmeter_links("A"),
+        SEL_B: _smartmeter_links("B"),
+        SEL_OTHER: _smartmeter_links("OTHER"),
+    }
+    fake_tnb.dashboard_pages = {
+        "DEFAULT": _dashboard_for("1001", DEFAULT_CA),
+        "A": _dashboard_for("2001", SELECTED_A),
+        "B": _dashboard_for("3001", SELECTED_B),
+        "OTHER": _dashboard_for("4001", UNSELECTED_CA),
+    }
+    fake_tnb.timeseries_by_sdpudcid = {
+        "1001": {
+            "usage": [timeseries_payload("usage", [("2026-07-12 22:00", 9.0)])],
+            "cost": [timeseries_payload("cost", [("2026-07-12 00:00", 90.0)])],
+        },
+        "2001": {
+            "usage": [timeseries_payload("usage", [("2026-07-12 22:00", 1.0)])],
+            "cost": [timeseries_payload("cost", [("2026-07-12 00:00", 4.0)])],
+        },
+        "3001": {
+            "usage": [timeseries_payload("usage", [("2026-07-12 22:00", 2.0)])],
+            "cost": [timeseries_payload("cost", [("2026-07-12 00:00", 8.0)])],
+        },
+        "4001": {
+            "usage": [timeseries_payload("usage", [("2026-07-12 22:00", 7.0)])],
+            "cost": [timeseries_payload("cost", [("2026-07-12 00:00", 70.0)])],
+        },
+    }
+    return client, fake_tnb
+
+
+async def test_discovery_selects_each_account_to_find_its_meter(switched_multi_account_portal):
+    """Each wanted account is selected in turn; unselected ones are left alone."""
+    client, fake_tnb = switched_multi_account_portal
+
+    data = await client.async_get_data(START, END, accounts={SELECTED_A, SELECTED_B})
+
+    assert data.scoped is True
+    assert set(data.meters) == {SELECTED_A, SELECTED_B}
+    assert data.meters[SELECTED_A].sdpudcid == "2001"
+    assert data.meters[SELECTED_B].sdpudcid == "3001"
+    queried = {q["sdpudcid"] for q in fake_tnb.timeseries_queries}
+    assert queried == {"2001", "3001"}
+    # The unselected account was never selected, and the dashboard is left
+    # on the account it started on.
+    assert SEL_OTHER not in fake_tnb.account_switches
+    assert fake_tnb.account_switches[-1] == SEL_DEFAULT
+
+
+async def test_discovery_skips_prepaid_account(switched_multi_account_portal):
+    """A prepaid account redirects to its own dashboard and has no meter link."""
+    client, fake_tnb = switched_multi_account_portal
+    fake_tnb.account_selector_prepay = {SEL_B}
+
+    data = await client.async_get_data(START, END, accounts={SELECTED_A, SELECTED_B})
+
+    assert set(data.meters) == {SELECTED_A}
+    queried = {q["sdpudcid"] for q in fake_tnb.timeseries_queries}
+    assert queried == {"2001"}
+
+
+async def test_discovery_skips_account_without_smartmeter_link(switched_multi_account_portal):
+    """An account whose dashboard has no View Energy Usage link is skipped."""
+    client, fake_tnb = switched_multi_account_portal
+    fake_tnb.account_selector_pages[SEL_B] = "<html>no smart meter</html>"
+
+    data = await client.async_get_data(START, END, accounts={SELECTED_A, SELECTED_B})
+
+    assert set(data.meters) == {SELECTED_A}
+
+
+async def test_discovery_keeps_default_account_link_without_switching(
+    switched_multi_account_portal,
+):
+    """Only the default account is wanted, so nothing needs selecting."""
+    client, fake_tnb = switched_multi_account_portal
+
+    data = await client.async_get_data(START, END, accounts={DEFAULT_CA})
+
+    assert set(data.meters) == {DEFAULT_CA}
+    assert fake_tnb.account_switches == []
+
+
 def test_worst_case_waits_fit_home_assistant_setup_timeout():
     """A first refresh still running after 300 s is cancelled and not retried.
 

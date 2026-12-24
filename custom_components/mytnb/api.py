@@ -68,6 +68,15 @@ _HTML_HEADERS = {
 }
 
 _SMARTMETER_PATH_RE = re.compile(r"/AccountManagement/SmartMeter/Index/TRIL\?caNo=[^\"\s]+")
+# The account dropdown on the myaccount dashboard: one <li> per account on
+# the login, its id the selector CheckIsPrepaymentCA takes and its title
+# ending in the 12-digit Contract Account ("T145 - 220202566510").
+_ACCOUNT_LIST_ITEM_RE = re.compile(r"(?is)<li\b([^>]*)>(.*?)</li>")
+_ACCOUNT_LIST_ITEM_CLASS_RE = re.compile(r"\baccountListItem\b")
+_ATTR_ID_RE = re.compile(r'\bid=["\']([^"\']+)["\']')
+_ACCOUNT_DIGITS_RE = re.compile(r"\b(\d{12})\b")
+# The dashboard states which account it was rendered for.
+_SELECTED_ACCOUNT_RE = re.compile(r'var\s+accountNo\s*=\s*"(\d{12})"')
 _FORM_FIELD_RE = re.compile(r'name="([^"]+)" value="([^"]*)"')
 _SDPUDCID_RE = re.compile(r'"sdpudcid":"(\d+)"')
 _BILL_TOKEN_RE = re.compile(r"PrintPDF\(\s*'([0-9A-Fa-f]+)'\s*\)")
@@ -129,6 +138,7 @@ MAINTENANCE_WINDOW_END = time(1, 0)
 
 # Account dashboard paths, joined to _ACCOUNT_BASE at request time.
 _ACCOUNT_DASHBOARD_PATH = "/AccountManagement/IndividualDashboard"
+_ACCOUNT_SWITCH_PATH = "/AccountManagement/IndividualDashboard/CheckIsPrepaymentCA"
 _INIT_PROTECT_PATH = "/AccountManagement/ViewAccountProfile/InitProtectID"
 _PRINT_PDF_PATH = "/AccountManagement/ViewAccountProfile/PrintPDF2"
 
@@ -441,65 +451,23 @@ def _is_login_url(url: Any) -> bool:
     return "login" in str(getattr(url, "path", "")).lower()
 
 
-def _dashboard_diagnostics(html: str) -> list[str]:
-    """TEMP DIAGNOSTIC: describe the account dashboard HTML for debugging."""
-    def _flat(text: str) -> str:
-        return re.sub(r"\s+", " ", text).strip()
+def _parse_account_list(html: str) -> dict[str, str]:
+    """Map each account-list selector on the dashboard to its CA number.
 
-    lines: list[str] = []
-    low = html.lower()
-    lines.append(
-        f"len={len(html)} smartmeter={low.count('smartmeter')} tril={low.count('tril')} "
-        f"cano={low.count('cano')} energyusage={low.count('energy usage')} "
-        f"printpdf={low.count('printpdf')} accountlistitem={low.count('accountlistitem')} "
-        f"script={low.count('<script')}"
-    )
-
-    items = re.findall(r"(?is)<li\b[^>]*accountListItem[^>]*>.*?</li>", html)
-    lines.append(f"accountListItems={len(items)}")
-    for i, item in enumerate(items[:10]):
-        lines.append(f"ITEM{i}: {_flat(item)[:1300]}")
-
-    for i, m in enumerate(re.finditer(r"PrintPDF", html)):
-        s, e = max(0, m.start() - 200), min(len(html), m.end() + 200)
-        lines.append(f"PRINTPDF{i}@{m.start()}: {_flat(html[s:e])[:400]}")
-        if i >= 12:
-            break
-
-    for i, m in enumerate(re.finditer(r"Energy Usage", html, re.I)):
-        s, e = max(0, m.start() - 200), min(len(html), m.end() + 200)
-        lines.append(f"ENERGY{i}@{m.start()}: {_flat(html[s:e])[:400]}")
-        if i >= 10:
-            break
-
-    for i, m in enumerate(re.finditer(r"(?is)<script\b(?![^>]*\bsrc=)[^>]*>(.*?)</script>", html)):
-        body = m.group(1)
-        if any(
-            k in body
-            for k in (
-                "accountNo",
-                "allowedAccountList",
-                "accountListItem",
-                "IndividualDashboard",
-                "PrintPDF",
-            )
-        ):
-            flat = _flat(body)
-            lines.append(f"SCRIPT{i} len={len(body)}")
-            for j in range(0, min(len(flat), 6000), 500):
-                lines.append(f"SCRIPT{i}::{j}: {flat[j:j + 500]}")
-
-    onclicks = sorted(set(re.findall(r"""onclick=["']([^"']+)["']""", html)))
-    lines.append(f"onclicks({len(onclicks)}): " + " | ".join(onclicks)[:1800])
-
-    idx = html.find("accountListItem")
-    if idx < 0:
-        idx = html.find("accountNo")
-    if idx >= 0:
-        chunk = _flat(html[max(0, idx - 1500) : idx + 8000])
-        for j in range(0, min(len(chunk), 9500), 500):
-            lines.append(f"LISTREGION::{j}: {chunk[j:j + 500]}")
-    return lines
+    ``selectedAccountID`` takes the selector (the <li>'s id), not the CA, so
+    the list's titles are read to learn which account each selector is.
+    """
+    accounts: dict[str, str] = {}
+    for attrs, body in _ACCOUNT_LIST_ITEM_RE.findall(html):
+        if not _ACCOUNT_LIST_ITEM_CLASS_RE.search(attrs):
+            continue
+        selector = _ATTR_ID_RE.search(attrs)
+        if selector is None:
+            continue
+        ca_number = _ACCOUNT_DIGITS_RE.search(_TAG_RE.sub(" ", body))
+        if ca_number is not None:
+            accounts.setdefault(selector.group(1), ca_number.group(1))
+    return accounts
 
 
 class MyTNBClient:
@@ -855,44 +823,120 @@ class MyTNBClient:
             raise MyTNBConnectionError(f"Login flow failed: {_safe_error(err)}") from err
         self._active_path = path
 
-    async def _discover_smartmeter_paths(self) -> list[str]:
-        """Find every smartmeter page link on the account dashboard.
-
-        Each link's caNo is an encrypted token, not the CA number, so it
-        can't be built from what the mobile API returns; the dashboard links
-        to them, one per account with a smart meter.
-        """
+    async def _fetch_account_dashboard_html(self) -> str:
+        """Load the myaccount account dashboard HTML on the current session."""
         async with self._session.get(f"{_ACCOUNT_BASE}{_ACCOUNT_DASHBOARD_PATH}") as response:
             if response.status in (401, 403) or "SessionExpired" in response.url.path:
                 raise MyTNBAuthError(
                     f"Account dashboard rejected (status {response.status}, {response.url.path})"
                 )
             response.raise_for_status()
-            html = await response.text()
-        # TEMP DIAGNOSTIC: dump what the account dashboard actually contains.
-        for _line in _dashboard_diagnostics(html):
-            _LOGGER.debug("DASH DIAG %s", _line)
+            return await response.text()
+
+    async def _select_dashboard_account(self, selector: str) -> bool:
+        """Select an account on the account dashboard; True if it is prepaid.
+
+        The dashboard is rendered for one selected account at a time. Its
+        account list's click handler calls this endpoint (which stores the
+        selection in the session) before loading the dashboard again.
+        """
+        try:
+            async with self._session.get(
+                f"{_ACCOUNT_BASE}{_ACCOUNT_SWITCH_PATH}",
+                params={"selectedAccountID": selector},
+                headers={
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Referer": f"{_ACCOUNT_BASE}{_ACCOUNT_DASHBOARD_PATH}",
+                    "Accept": "*/*",
+                    "Content-Type": "application/json; charset=utf-8",
+                },
+            ) as response:
+                if response.status in (401, 403) or "SessionExpired" in response.url.path:
+                    raise MyTNBAuthError(
+                        f"Account switch rejected (status {response.status}, {response.url.path})"
+                    )
+                response.raise_for_status()
+                result = (await response.text()).strip().lower()
+        except aiohttp.ClientError as err:
+            raise MyTNBConnectionError(
+                f"Account switch request failed: {_safe_error(err)}"
+            ) from err
+        return result == "true"
+
+    async def _discover_smartmeter_paths(
+        self, accounts: Collection[str] | None = None
+    ) -> list[str]:
+        """Find the smartmeter page link for each account on the login.
+
+        Each link's caNo is an encrypted token, not the CA number, so it
+        can't be built from what the mobile API returns. The account
+        dashboard renders the link only for its currently selected account
+        (the login's default), so every other account is selected in turn
+        through CheckIsPrepaymentCA and the dashboard reloaded to read its
+        link. With `accounts`, only those CAs are looked up.
+        """
+        html = await self._fetch_account_dashboard_html()
         # The link is HTML: undo the &amp; escaping of its query string.
         paths = list(
             dict.fromkeys(
                 match.replace("&amp;", "&") for match in _SMARTMETER_PATH_RE.findall(html)
             )
         )
-        _LOGGER.debug("Discovered %d smartmeter path(s): %s", len(paths), paths)
+        items = _parse_account_list(html)
+        selected = _SELECTED_ACCOUNT_RE.search(html)
+        original = selected.group(1) if selected else None
+        wanted = set(accounts) if accounts is not None else None
+        switched = False
+        try:
+            for selector, ca_number in items.items():
+                if wanted is not None and ca_number not in wanted:
+                    continue
+                if ca_number == original:
+                    # Already rendered on the first page.
+                    continue
+                switched = True
+                if await self._select_dashboard_account(selector):
+                    # A prepaid account has no smart meter page.
+                    continue
+                page = await self._fetch_account_dashboard_html()
+                match = _SMARTMETER_PATH_RE.search(page)
+                if match is None:
+                    _LOGGER.debug("Account %s has no smart meter link", ca_number)
+                    continue
+                path = match.group(0).replace("&amp;", "&")
+                if path in paths:
+                    continue
+                _LOGGER.debug("Found smart meter link for account %s", ca_number)
+                paths.append(path)
+        finally:
+            # Leave the session on the account it started on, which is the
+            # one the bill and account details belong to.
+            if switched and original is not None:
+                original_selector = next(
+                    (sel for sel, ca in items.items() if ca == original), None
+                )
+                if original_selector is not None:
+                    try:
+                        await self._select_dashboard_account(original_selector)
+                    except (MyTNBError, aiohttp.ClientError) as err:
+                        _LOGGER.debug(
+                            "Could not restore the dashboard's selected account: %s", err
+                        )
         if not paths:
             raise MyTNBNoSmartMeterError(
                 "Logged in, but the account dashboard links to no smart meter"
             )
-        if len(paths) > 1:
-            _LOGGER.debug("%d smart meters on the account dashboard", len(paths))
+        _LOGGER.debug("Discovered %d smartmeter path(s)", len(paths))
         return paths
 
-    async def _all_smartmeter_paths(self, *, strict: bool = True) -> list[str]:
+    async def _all_smartmeter_paths(
+        self, *, strict: bool = True, accounts: Collection[str] | None = None
+    ) -> list[str]:
         """Every smartmeter page to consider, including a configured one."""
         if self._smartmeter_paths is not None:
             return self._smartmeter_paths
         try:
-            paths = await self._discover_smartmeter_paths()
+            paths = await self._discover_smartmeter_paths(accounts)
         except (MyTNBError, aiohttp.ClientError) as err:
             if self._smartmeter_path is None or strict:
                 if isinstance(err, aiohttp.ClientError):
@@ -910,7 +954,9 @@ class MyTNBClient:
         self._smartmeter_paths = paths
         return paths
 
-    async def _discover_meters(self, *, strict: bool = True) -> list[MeterInfo]:
+    async def _discover_meters(
+        self, *, strict: bool = True, accounts: Collection[str] | None = None
+    ) -> list[MeterInfo]:
         """Map each smart meter on the login to its CA and sdpudcid.
 
         The smartliving dashboard names the meter's CA, so each meter's page
@@ -921,9 +967,13 @@ class MyTNBClient:
         if self._meter_infos is not None:
             return self._meter_infos
         infos: list[MeterInfo] = []
-        for path in await self._all_smartmeter_paths(strict=strict):
+        seen: set[str | None] = set()
+        for path in await self._all_smartmeter_paths(strict=strict, accounts=accounts):
             if path == self._smartmeter_path and self.sdpudcid is not None:
-                infos.append(MeterInfo(self.account_number, self.sdpudcid, path))
+                info = MeterInfo(self.account_number, self.sdpudcid, path)
+                if info.ca_number not in seen:
+                    seen.add(info.ca_number)
+                    infos.append(info)
                 continue
             try:
                 await self._open_smartmeter_page(path)
@@ -931,6 +981,9 @@ class MyTNBClient:
             except MyTNBNoSmartMeterError as err:
                 _LOGGER.debug("Smart meter page %s has no meter: %s", path, err)
                 continue
+            if ca_number in seen:
+                continue
+            seen.add(ca_number)
             infos.append(MeterInfo(ca_number, sdpudcid, path))
         if self._smartmeter_paths is not None:
             # Only cache after the full list was found; a fallback stays
@@ -942,7 +995,7 @@ class MyTNBClient:
         self, accounts: Collection[str] | None
     ) -> tuple[list[MeterInfo], bool]:
         """The meters to scrape, and whether their feeds are CA-scoped."""
-        infos = await self._discover_meters(strict=accounts is not None)
+        infos = await self._discover_meters(strict=accounts is not None, accounts=accounts)
         if accounts is not None:
             wanted = set(accounts)
             return [info for info in infos if info.ca_number in wanted], True

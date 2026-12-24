@@ -94,6 +94,12 @@ class FakeTNB:
         self.timeseries_queries: list[dict[str, str]] = []
         # myaccount bill flow; "expired" redirects to /Home/SessionExpired
         self.account_dashboard_bodies: list[str] = [ACCOUNT_DASHBOARD_PAGE]
+        # Account switching on the myaccount dashboard: CheckIsPrepaymentCA
+        # stores the chosen account, and the dashboard renders for it.
+        self.account_selector_pages: dict[str, str] = {}
+        self.account_selector_prepay: set[str] = set()
+        self.selected_account_selector: str | None = None
+        self.account_switches: list[str] = []
         self.billing_no = BILLING_NO
         self.pdf_body: bytes = BILL_PDF
         self.selected_account_ids: list[str] = []
@@ -108,6 +114,10 @@ class FakeTNB:
         self.app.router.add_get("/my_energy_request/timeseries", self._timeseries)
         self.app.router.add_get(
             "/AccountManagement/IndividualDashboard", self._account_dashboard
+        )
+        self.app.router.add_get(
+            "/AccountManagement/IndividualDashboard/CheckIsPrepaymentCA",
+            self._check_prepay,
         )
         self.app.router.add_get("/Home/SessionExpired", self._session_expired)
         self.app.router.add_post(
@@ -161,10 +171,19 @@ class FakeTNB:
 
 
     async def _account_dashboard(self, request: web.Request) -> web.Response:
-        body = self._pop(self.account_dashboard_bodies)
+        if self.selected_account_selector in self.account_selector_pages:
+            body = self.account_selector_pages[self.selected_account_selector]
+        else:
+            body = self._pop(self.account_dashboard_bodies)
         if body == "expired":
             raise web.HTTPFound("/Home/SessionExpired")
         return web.Response(text=body, content_type="text/html")
+
+    async def _check_prepay(self, request: web.Request) -> web.Response:
+        selector = request.query.get("selectedAccountID", "")
+        self.account_switches.append(selector)
+        self.selected_account_selector = selector
+        return web.json_response(selector in self.account_selector_prepay)
 
     async def _session_expired(self, request: web.Request) -> web.Response:
         return web.Response(text="<html>Session expired</html>", content_type="text/html")

@@ -45,10 +45,28 @@ The account dashboard's **View Energy Usage** links point to:
 /AccountManagement/SmartMeter/Index/TRIL?caNo=<token>
 ```
 
-There is one link per account with a smart meter. `caNo` is an encrypted
-50-character token, not the account number, so it can only be read from this
-page. The HTML escapes the link's `&` as `&amp;`. There's no such link if the
-account has no smart meter.
+Only the currently selected account's link is rendered on the page. The
+account dropdown lists every account on the login as
+`<li id="<selector>" class="list-group-item accountListItem">` with the CA in
+its title; selecting an account calls:
+
+```
+GET /AccountManagement/IndividualDashboard/CheckIsPrepaymentCA?selectedAccountID=<selector>
+```
+
+which stores the selection in the session cookie (and answers `true` for a
+prepaid account, which has no smart meter page). Loading the dashboard again
+then renders that account's **View Energy Usage** link:
+
+```
+/AccountManagement/SmartMeter/Index/TRIL?caNo=<token>
+```
+
+`caNo` is an encrypted 50-character token, not the account number, so it can
+only be read from this page. The HTML escapes the link's `&` as `&amp;`.
+There's no such link if the account has no smart meter. The integration
+selects each wanted account in turn and restores the original selection
+afterwards.
 
 ## 4. Open the smart meter page
 
