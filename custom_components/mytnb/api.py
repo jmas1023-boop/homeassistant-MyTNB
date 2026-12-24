@@ -962,7 +962,6 @@ class MyTNBClient:
                 path = match.group(0).replace("&amp;", "&")
                 if path in paths:
                     continue
-                _LOGGER.debug("Found smart meter link for account %s", ca_number)
                 paths.append(path)
         finally:
             # Leave the session on the account it started on, which is the
@@ -982,7 +981,8 @@ class MyTNBClient:
             raise MyTNBNoSmartMeterError(
                 "Logged in, but the account dashboard links to no smart meter"
             )
-        _LOGGER.debug("Discovered %d smartmeter path(s)", len(paths))
+        if len(paths) > 1:
+            _LOGGER.debug("%d smart meters on the account dashboard", len(paths))
         return paths
 
     async def _all_smartmeter_paths(
@@ -1027,9 +1027,6 @@ class MyTNBClient:
         for path in await self._all_smartmeter_paths(strict=strict, accounts=accounts):
             if path == self._smartmeter_path and self.sdpudcid is not None:
                 info = MeterInfo(self.account_number, self.sdpudcid, path)
-                _LOGGER.debug(
-                    "Configured meter: ca=%s sdpudcid=%s", info.ca_number, info.sdpudcid
-                )
                 if info.ca_number not in seen:
                     seen.add(info.ca_number)
                     infos.append(info)
@@ -1040,9 +1037,7 @@ class MyTNBClient:
             except MyTNBNoSmartMeterError as err:
                 _LOGGER.debug("Smart meter page %s has no meter: %s", path, err)
                 continue
-            _LOGGER.debug("Smart meter page maps to ca=%s sdpudcid=%s", ca_number, sdpudcid)
             if ca_number in seen:
-                _LOGGER.debug("Skipping meter: ca %s already mapped", ca_number)
                 continue
             seen.add(ca_number)
             infos.append(MeterInfo(ca_number, sdpudcid, path))
@@ -1059,12 +1054,7 @@ class MyTNBClient:
         infos = await self._discover_meters(strict=accounts is not None, accounts=accounts)
         if accounts is not None:
             wanted = set(accounts)
-            selected = [info for info in infos if info.ca_number in wanted]
-            _LOGGER.debug(
-                "Selected meters: %s",
-                [(info.ca_number, info.sdpudcid) for info in selected],
-            )
-            return selected, True
+            return [info for info in infos if info.ca_number in wanted], True
         if len(infos) > 1:
             return [info for info in infos if info.ca_number is not None], True
         return infos, False
@@ -1128,10 +1118,6 @@ class MyTNBClient:
 
             if match := _SDPUDCID_RE.search(text):
                 number = _ACCOUNT_NUMBER_RE.search(text)
-                if number is None:
-                    _LOGGER.debug(
-                        "Smartliving dashboard has sdpudcid %s but no CA", match.group(1)
-                    )
                 return match.group(1), number.group(1) if number else None
 
             account_page = bool(_ACCOUNT_MARKER_RE.search(text))
